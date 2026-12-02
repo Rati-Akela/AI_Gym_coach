@@ -3,7 +3,7 @@
 [![CI](https://github.com/Rati-Akela/AI_Gym_coach/actions/workflows/ci.yml/badge.svg)](https://github.com/Rati-Akela/AI_Gym_coach/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11-blue)
 
-**Live demo:** _add your Streamlit link here after deploying_
+**Live demo:** https://ai-gym-coach-akela.streamlit.app/
 
 A real-time workout coach that watches you through your webcam, counts your reps, checks your form and talks to you while you train. It uses MediaPipe pose estimation for the vision, joint-angle rules for rep counting and form checks, and an LLM (Groq / Llama 3.3) plus text-to-speech for spoken coaching.
 

@@ -1,56 +1,63 @@
-import streamlit as st
-import os
+import logging
 import time
+
 import pandas as pd
-from services.auth.login_wall import render_login_wall
-from services.state.session_defaults import initial_session_defaults
-from services.config.workout_config import EXERCISE_OPTIONS
-from services.ui.style_loader import load_css, inject_local_font, inject_webrtc_styles
-from services.persistence.exercise_repository import init_db
-from streamlit_webrtc import webrtc_streamer, WebRtcMode
-from services.vision.exercise_video_processor import VideoProcessorClass
-from services.tracking.metrics import sync_metrics_update
-from services.persistence.exercise_repository import get_users_exercises
+import streamlit as st
+from dotenv import load_dotenv
 from groq import Groq
-from services.coaching.llm import LLMCoach
+from streamlit_webrtc import WebRtcMode, webrtc_streamer
+
+from services.auth.login_wall import render_login_wall
+from services.coaching.llm import LLMCoach, RuleBasedCoach
 from services.coaching.tts import TextToSpeech
 from services.coaching.voice_pipeline import VoicePipeline, autoplay_audio
+from services.config.paths import STATIC_DIR
+from services.config.settings import get_rtc_configuration, get_secret
+from services.config.workout_config import EXERCISE_OPTIONS, STRICTNESS_FRAMES
+from services.persistence.exercise_repository import get_users_exercises, init_db
+from services.state.session_defaults import initial_session_defaults
+from services.tracking.metrics import sync_metrics_update
+from services.ui.style_loader import inject_local_font, inject_webrtc_styles, load_css
+from services.vision.exercise_video_processor import VideoProcessorClass
 
-  
+load_dotenv()
+log = logging.getLogger(__name__)
+
+
+def build_voice_pipeline():
+    """Groq LLM coach when GROQ_API_KEY is set, otherwise the offline rule-based coach."""
+    api_key = get_secret("GROQ_API_KEY")
+    coach = RuleBasedCoach()
+
+    if api_key:
+        try:
+            coach = LLMCoach(Groq(api_key=api_key))
+        except Exception as exc:
+            log.warning("Groq client unavailable, using offline coach: %s", exc)
+
+    return VoicePipeline(coach, TextToSpeech())
+
+
 def main():
     st.set_page_config(
-        page_icon="🏋️‍♀️",
-        page_title="AI Real-time GYM Coach",
-        initial_sidebar_state="expanded",
-        layout="centered"
+        page_icon="🏋️‍♀️", page_title="AI Real-time GYM Coach", initial_sidebar_state="expanded", layout="centered"
     )
 
-    load_css(os.path.join(os.getcwd(), "static", "style.css"))
-    inject_local_font(os.path.join(os.getcwd(), "static", "AdobeClean.otf"), "AdobeClean")
+    load_css(STATIC_DIR / "style.css")
+    inject_local_font(STATIC_DIR / "AdobeClean.otf", "AdobeClean")
 
     init_db()
 
     if not render_login_wall():
-        return 
+        return
 
     initial_session_defaults()
 
     if "voice_pipeline" not in st.session_state:
-        try:
-            api_key = os.environ.get("GROQ_API_KEY", "")
-
-            if not api_key and hasattr(st, "secrets") and "GROQ_API_KEY" in st.secrets:
-                api_key = st.secrets["GROQ_API_KEY"]
-            
-            groq_client = Groq(api_key=api_key)
-            llm_coach = LLMCoach(groq_client)
-            tts = TextToSpeech()
-            st.session_state.voice_pipeline = VoicePipeline(llm_coach, tts)
-        except Exception as e:
-            st.session_state.voice_pipeline = None
+        st.session_state.voice_pipeline = build_voice_pipeline()
 
     workout_started = st.session_state.get("workout_started", False)
-    
+
     with st.sidebar:
         st.title("🏋️‍♂️ Apna AI Coach")
 
@@ -64,9 +71,16 @@ def main():
         if not workout_started:
             plan_exercise = st.selectbox("Exercise", options=EXERCISE_OPTIONS, key="plan_exercise")
 
-            plan_sets = st.number_input("Sets", min_value=0, max_value=50, key="plan_sets", step=1)
+            plan_sets = st.number_input("Sets", min_value=1, max_value=50, key="plan_sets", step=1)
 
-            plan_reps = st.number_input("Reps per Set", min_value=0, max_value=50, key="plan_reps", step=1)
+            plan_reps = st.number_input("Reps per Set", min_value=1, max_value=50, key="plan_reps", step=1)
+
+            st.selectbox(
+                "Form strictness",
+                options=list(STRICTNESS_FRAMES),
+                key="strictness",
+                help="Only clean reps count. Strict rejects a rep after a brief slip; Lenient forgives short ones.",
+            )
 
             st.markdown("")
 
@@ -77,17 +91,18 @@ def main():
                 st.session_state.target_sets = int(plan_sets)
                 st.session_state.reps_per_set = int(plan_reps)
                 st.session_state.reps = 0
+                st.session_state.rejected_reps = 0
+                st.session_state.last_rep_feedback = ""
+                st.session_state.last_notified_rejected = 0
                 st.session_state.workout_started = True
                 st.session_state.set_cycle_started_at = time.time()
                 st.session_state.last_saved_sets_completed = 0
 
                 if st.session_state.voice_pipeline:
                     result = st.session_state.voice_pipeline.process_event(
-                        event="workout_started",
-                        exercise=plan_exercise,
-                        metrics={}
+                        event="workout_started", exercise=plan_exercise, metrics={}
                     )
-                    
+
                     if result:
                         st.session_state.audio_to_play, st.session_state.coach_feedback = result
 
@@ -105,12 +120,10 @@ def main():
 
             if end_session_button:
                 st.session_state.workout_started = False
-                
+
                 if st.session_state.voice_pipeline:
                     result = st.session_state.voice_pipeline.process_event(
-                        event="workout_completed",
-                        exercise=exercise,
-                        metrics={}
+                        event="workout_completed", exercise=exercise, metrics={}
                     )
                     if result:
                         st.session_state.audio_to_play, st.session_state.coach_feedback = result
@@ -129,7 +142,8 @@ def main():
 
             st.subheader("Progress")
 
-            st.metric("Total Reps", f"{total_reps}")
+            st.metric("Counted Reps", f"{total_reps}", help="Only reps with full range of motion and good form")
+            st.metric("Rejected Reps", f"{st.session_state.rejected_reps}", help="Half reps or reps with a form fault")
             st.metric("Current Set Reps", f"{current_set_reps} / {reps_per_set}")
             st.metric("Sets Completed", f"{sets_completed} / {target_sets}")
 
@@ -138,7 +152,7 @@ def main():
             if exercise == "Squats":
                 st.subheader("Squat Metrics")
                 st.metric("Knee Angle", f"{st.session_state.knee_angle}°")
-                st.metric("Back Angle", f"{st.session_state.back_angle}°")
+                st.metric("Torso Lean", f"{st.session_state.torso_lean}°")
                 st.metric("Depth Status", st.session_state.depth_status)
 
             elif exercise == "Push-ups":
@@ -167,9 +181,16 @@ def main():
 
     st.title("AI Real-time GYM Coach")
     st.markdown("#### Real-time pose detection with proactive AI voice coaching")
- 
+
     if st.session_state.get("audio_to_play"):
         autoplay_audio(st.session_state.audio_to_play)
+
+    last_rep = st.session_state.get("last_rep_feedback", "")
+    if workout_started and last_rep:
+        if last_rep.startswith("Rep not counted"):
+            st.warning(f"❌ {last_rep}")
+        else:
+            st.success(f"✅ {last_rep}")
 
     if st.session_state.get("coach_feedback"):
         st.markdown("")
@@ -201,12 +222,9 @@ def main():
             key="exercise-analysis",
             mode=WebRtcMode.SENDRECV,
             video_processor_factory=VideoProcessorClass,
-            rtc_configuration={"iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]},
-            media_stream_constraints={
-                "video": True,
-                "audio": False
-            },
-            async_processing=True
+            rtc_configuration=get_rtc_configuration(),
+            media_stream_constraints={"video": True, "audio": False},
+            async_processing=True,
         )
 
         sync_metrics_update(context)
@@ -228,11 +246,11 @@ def main():
 
         arr = [
             {
-                "Exercise": row['exercise_name'],
-                "Reps": row['reps'],
-                "Sets": row['sets'],
-                "Time (sec)": row['time'],
-                "Date": row['created_at']
+                "Exercise": row["exercise_name"],
+                "Reps": row["reps"],
+                "Sets": row["sets"],
+                "Time (sec)": row["time"],
+                "Date": row["created_at"],
             }
             for row in history_rows
         ]
@@ -241,11 +259,9 @@ def main():
 
         if not df.empty:
             df["Date"] = pd.to_datetime(df["Date"]).dt.date
-            agg_df = df.groupby(["Exercise", "Date"]).agg({
-                "Reps": 'sum',
-                "Sets": "sum",
-                "Time (sec)": "sum"
-            }).reset_index()
+            agg_df = (
+                df.groupby(["Exercise", "Date"]).agg({"Reps": "sum", "Sets": "sum", "Time (sec)": "sum"}).reset_index()
+            )
             agg_df.index += 1
             st.table(agg_df, border="horizontal")
         else:
@@ -254,4 +270,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-    

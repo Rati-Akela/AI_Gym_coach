@@ -1,17 +1,22 @@
 # Python
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
 
-# Virtual environment
+# Virtual environments
 venv/
+.venv/
 .env/
+
+# Secrets and local data: never commit these
+.env
+.streamlit/secrets.toml
+data.db
 
 # OS files
 .DS_Store
 Thumbs.db
-
-# Database
-Main App/data.db
 
 # Logs
 *.log
